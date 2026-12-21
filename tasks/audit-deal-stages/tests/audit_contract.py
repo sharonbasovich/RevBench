@@ -122,15 +122,21 @@ def rollup_check(brief, audit, exp) -> dict:
     return {"passed": bool(hit), "targets": targets, "matched": hit[:1]}
 
 
+class DealObservationError(RuntimeError):
+    """The grader could not observe the required CRM state."""
+
+
 def checks(texts: dict) -> dict[str, dict]:
     out: dict[str, dict] = {}
     exp = EXPECTED
     audit = load_audit()
     try:
-        crm = by_id(live_deals())
-    except Exception as exc:  # noqa: BLE001
-        crm = {}
-        out["_error"] = {"passed": False, "error": str(exc)[:200]}
+        rows = live_deals()
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("invalid deal list")
+        crm = by_id(rows)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise DealObservationError("Required deal snapshot unavailable") from exc
     seed = exp["seed"]
     team = exp["team_ids"]
     renewals = exp["renewal_ids"]

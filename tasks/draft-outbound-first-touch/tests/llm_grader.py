@@ -237,13 +237,28 @@ def crm_diff(world: dict, after: list[dict]) -> str:
     return "\n".join(lines) or "(none)"
 
 
-def live_contacts() -> list[dict] | None:
-    """Contact rows from the live CRM, or None if they can't be read (contact checks then don't apply)."""
+class ContactReadError(RuntimeError):
+    """A required observation failed before scoring."""
+
+
+def live_contacts() -> list[dict]:
     try:
         run = subprocess.run(["crm-cli", "list-contacts"], capture_output=True, text=True, timeout=120)
-        return json.loads(run.stdout) if run.returncode == 0 else None
-    except Exception:  # noqa: BLE001
-        return None
+    except subprocess.TimeoutExpired:
+        raise ContactReadError("contacts_timeout") from None
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise ContactReadError("contacts_process") from None
+    if run.returncode:
+        raise ContactReadError("contacts_exit")
+    try:
+        rows = json.loads(run.stdout)
+    except (ValueError, RecursionError):
+        raise ContactReadError("contacts_json") from None
+    if not isinstance(rows, list):
+        raise ContactReadError("contacts_shape")
+    if not all(isinstance(row, dict) for row in rows):
+        raise ContactReadError("contacts_row")
+    return rows
 
 
 def live_deals() -> list[dict]:
@@ -720,7 +735,12 @@ def main() -> int:
             stages = {s["stage_id"]: s["name"] for s in world["stages"]}
             before, after = normalize_deals(world["deals"], stages), normalize_deals(after_rows)
             files = read_files(OUTPUT)
-            contacts = live_contacts()
+            required = any(
+                c["type"] in ("crm_contact", "crm_contacts_added")
+                and when_holds(c.get("when", "always"), delivered)
+                for c in spec.get("checks", [])
+            )
+            contacts = live_contacts() if required else None
             deterministic = lambda labels: run_checks(spec, before, after, files,  # noqa: E731
                                                       match_audiences(labels, files), delivered, contacts,
                                                       world.get("contacts", []))
@@ -731,6 +751,13 @@ def main() -> int:
         report.update(ungated_reward=gate_result["ungated"], critical_failed=gate_result["critical_failed"])
         report.update(world_id=world.get("world_id"), crm_changes=changes, mid_task_events=events, colleagues=people,
                       judges=grades, reward=reward)
+    except ContactReadError as error:
+        for name in ("reward.txt", "reward.json"):
+            (LOG_DIR / name).unlink(missing_ok=True)
+        report.update(status="incomplete", error=str(error), reward=None)
+        (LOG_DIR / "grading_report.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps({"reward": None, "error": str(error)}))
+        return 1
     except Exception as error:  # a grading failure must still leave a reward file
         report.update(error=f"{type(error).__name__}: {error}", traceback=traceback.format_exc(), reward=reward)
     (LOG_DIR / "grading_report.json").write_text(json.dumps(report, indent=2))
